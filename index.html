@@ -1,0 +1,1088 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Морской бой</title>
+
+<style>
+:root{
+    /* min cell size for touch friendliness */
+    --cell-min: 44px;
+    --board-max: 640px;
+    --board-min: calc(var(--cell-min) * 10);
+}
+body {
+    background: #0e1b2c;
+    color: white;
+    font-family: Arial;
+    text-align: center;
+}
+
+#container {
+    display: flex;
+    justify-content: center;
+    gap: 40px;
+    margin-top: 20px;
+}
+
+#board {
+    /* legacy #board kept for compatibility; primary grid rules apply to .board below */
+}
+
+.board {
+    display: grid;
+    grid-template-columns: repeat(10, 1fr);
+    /* responsive width: no less than 10*cell-min, no more than board-max, prefer viewport */
+    width: clamp(var(--board-min), 80vmin, var(--board-max));
+    /* keep square cells via aspect-ratio */
+    gap: 0; /* no gaps between cells */
+    box-sizing: border-box; /* include border in width calculations */
+    padding: 0;
+    border: 3px solid rgba(255,255,255,0.06);
+    overflow: hidden;
+}
+
+.cell {
+    background: #1f3b5c;
+    border: 1px solid #0a1a2a;
+    aspect-ratio: 1/1;
+    width: 100%;
+    box-sizing: border-box; /* ensure border stays inside cell dimensions */
+    /* responsive font for markers */
+    font-size: clamp(14px, 2.5vmin, 20px);
+    display:flex;align-items:center;justify-content:center;
+}
+
+.cell.ship {
+    background: #3aaed8;
+}
+
+/* hide enemy ships visually until they are hit */
+.cell[data-owner="enemy"].ship { background: #1f3b5c; }
+
+/* hit / miss styles */
+.cell.miss { background: rgba(255,255,255,0.06); opacity: 0.6; }
+.cell.hit { background: rgba(220,80,80,0.9); }
+.cell.sunk { background: rgba(120,20,20,0.95); }
+
+/* revealed enemy ships after game end */
+.cell.revealed { background: rgba(255,230,120,0.35); color: #222; animation: revealBlink 1s ease-in-out infinite; }
+
+@keyframes revealBlink {
+    0% { box-shadow: 0 0 0 0 rgba(255,220,80,0); transform: scale(1); }
+    50% { box-shadow: 0 0 18px 8px rgba(255,220,80,0.45); transform: scale(1.03); }
+    100% { box-shadow: 0 0 0 0 rgba(255,220,80,0); transform: scale(1); }
+}
+
+#dock {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: min(320px, 30vw);
+}
+
+/* Responsive layout: stack board and dock on small screens */
+@media (max-width: 700px) {
+    #container { flex-direction: column; align-items: center; gap: 16px; }
+    .board { width: min(90vmin, 360px); }
+    #dock { flex-direction: row; flex-wrap: wrap; justify-content: center; }
+    #dock .ship { margin: 4px; }
+    h2 { font-size: 1.1rem; }
+}
+
+.ship {}
+
+/* Dock controls and ship visuals — scope to #dock to avoid colliding with .cell.ship */
+#dock #autoPlaceBtn{
+    padding: 8px 12px;
+    background: rgba(58,174,216,0.12);
+    color: #9fdaf0;
+    border: 1px solid rgba(58,174,216,0.18);
+    border-radius: 6px;
+    cursor: pointer;
+    margin-bottom: 6px;
+}
+
+#dock .ship {
+    padding: 8px;
+    background: #4a7dbb;
+    cursor: grab;
+    border-radius: 4px;
+    user-select: none;
+}
+
+/* compact dock for small screens */
+@media (max-width:700px){
+    #dock{ flex-direction: row; flex-wrap: nowrap; overflow-x: auto; align-items:center; }
+    #dock .ship{ min-width:44px; width:44px; height:44px; padding:6px; display:flex;align-items:center;justify-content:center; font-size:0.8rem; }
+    #dock .ship::after{ content: attr(data-size); }
+}
+</style>
+</head>
+
+<body>
+
+<h2>⚓ Морской бой</h2>
+
+<div id="status" style="margin-bottom:8px;">
+    <strong>Счёт:</strong>
+    <span id="playerScore">Игрок: 0</span>
+    &nbsp;—&nbsp;
+    <span id="enemyScore">Противник: 0</span>
+    &nbsp;&nbsp;<span id="message" style="margin-left:12px;color:#ffd; font-weight:600;"></span>
+    &nbsp;&nbsp;<span id="turnIndicator" style="margin-left:12px;color:#9fdaf0;font-weight:600;"></span>
+</div>
+
+<div id="container">
+    <div id="playerBoard" class="board"></div>
+    <div id="enemyBoard" class="board enemy"></div>
+
+    <div id="dock">
+        <button id="autoPlaceBtn">Авторасстановка</button>
+        <div class="ship" data-size="4">Корабль 4</div>
+        <div class="ship" data-size="3">Корабль 3</div>
+        <div class="ship" data-size="3">Корабль 3</div>
+        <div class="ship" data-size="2">Корабль 2</div>
+        <div class="ship" data-size="2">Корабль 2</div>
+        <div class="ship" data-size="2">Корабль 2</div>
+        <div class="ship" data-size="1">Корабль 1</div>
+        <div class="ship" data-size="1">Корабль 1</div>
+        <div class="ship" data-size="1">Корабль 1</div>
+        <div class="ship" data-size="1">Корабль 1</div>
+    </div>
+</div>
+
+<script>
+const playerBoard = document.getElementById("playerBoard");
+const enemyBoard = document.getElementById("enemyBoard");
+const SIZE = 10;
+let shipIdCounter = 1;
+// game turn: 'placement' | 'player' | 'enemy'
+let currentTurn = 'placement';
+
+// Enemy AI state: Hunt (search) + Target (finish a hit ship)
+const enemyAI = {
+    mode: 'hunt',
+    targets: [], // queue of {x,y} to try when in target mode
+    hits: [],    // current hit coordinates on the target ship
+    tried: new Set(), // 'x,y' strings of already tried cells
+    remainingShipSizes: [] // will be initialized on load from INITIAL_SHIP_SIZES
+};
+
+function keyXY(x,y){ return `${x},${y}`; }
+function inBounds(x,y){ return x>=1 && x<=SIZE && y>=1 && y<=SIZE; }
+function neighbors(x,y){
+    return [[x,y-1],[x+1,y],[x,y+1],[x-1,y]].filter(([nx,ny])=>inBounds(nx,ny));
+}
+
+// Hunt selection: prefer parity (checkerboard) and nearer center
+function pickHuntCell(){
+    // Build a heatmap of probabilities based on remaining ship sizes and known misses/hits.
+    const cells = Array.from(document.querySelectorAll('.cell[data-owner="player"]'))
+        .map(c=>({el:c, x:+c.dataset.x, y:+c.dataset.y}));
+    const score = Array(SIZE+1).fill(0).map(()=>Array(SIZE+1).fill(0));
+    const misses = new Set();
+    const sunk = new Set();
+    const hits = new Set();
+    cells.forEach(o=>{
+        if(o.el.classList.contains('miss')) misses.add(keyXY(o.x,o.y));
+        if(o.el.classList.contains('sunk')) sunk.add(keyXY(o.x,o.y));
+        if(o.el.classList.contains('hit')) hits.add(keyXY(o.x,o.y));
+    });
+
+    const remaining = enemyAI.remainingShipSizes.length ? enemyAI.remainingShipSizes : INITIAL_SHIP_SIZES.slice();
+    const requiredHits = new Set(enemyAI.hits.map(h=>keyXY(h.x,h.y)));
+    for(const size of remaining){
+        for(let y=1;y<=SIZE;y++){
+            for(let x=1;x<=SIZE;x++){
+                // horizontal
+                let ok = true; let includesHit = 0;
+                for(let i=0;i<size;i++){
+                    const cx = x + i; const cy = y;
+                    if(cx>SIZE){ ok=false; break; }
+                    const k = keyXY(cx,cy);
+                    if(misses.has(k) || sunk.has(k)) { ok=false; break; }
+                    if(hits.has(k)) includesHit++;
+                }
+                // if in target mode (we have required hits), candidate must include all required hits
+                if(ok){
+                    let includesRequired = true;
+                    if(requiredHits.size>0){
+                        for(const rh of requiredHits){
+                            if(!Array.from({length:size},(_,i)=>keyXY(x+i,y)).includes(rh)) { includesRequired = false; break; }
+                        }
+                    }
+                    if(requiredHits.size>0 && !includesRequired) ok = false;
+                }
+                if(ok){
+                    const weight = 1 + includesHit*6; // boost placements covering hits
+                    for(let i=0;i<size;i++){ score[y][x+i] += weight; }
+                }
+                // vertical
+                ok = true; includesHit = 0;
+                for(let i=0;i<size;i++){
+                    const cx = x; const cy = y + i;
+                    if(cy>SIZE){ ok=false; break; }
+                    const k = keyXY(cx,cy);
+                    if(misses.has(k) || sunk.has(k)) { ok=false; break; }
+                    if(hits.has(k)) includesHit++;
+                }
+                if(ok){
+                    let includesRequired = true;
+                    if(requiredHits.size>0){
+                        for(const rh of requiredHits){
+                            if(!Array.from({length:size},(_,i)=>keyXY(x,y+i)).includes(rh)) { includesRequired = false; break; }
+                        }
+                    }
+                    if(requiredHits.size>0 && !includesRequired) ok = false;
+                }
+                if(ok){
+                    const weight = 1 + includesHit*6;
+                    for(let i=0;i<size;i++){ score[y+i][x] += weight; }
+                }
+            }
+        }
+    }
+
+    // find max score cell among non-shot cells
+    let best = []; let bestScore = -1;
+    const cx = (SIZE+1)/2, cy = (SIZE+1)/2;
+    for(const o of cells){
+        const k = keyXY(o.x,o.y);
+        if(o.el.classList.contains('hit') || o.el.classList.contains('miss') || o.el.classList.contains('sunk')) continue;
+        const s = score[o.y][o.x] || 0;
+        if(s > bestScore){ bestScore = s; best = [o]; }
+        else if(s === bestScore){ best.push(o); }
+    }
+    if(best.length === 0) return null;
+    // tie-breaker: prefer closer to center; pick random among top 4 by center distance
+    best.sort((a,b)=>{
+        const da = Math.abs(a.x-cx)+Math.abs(a.y-cy);
+        const db = Math.abs(b.x-cx)+Math.abs(b.y-cy);
+        return da - db;
+    });
+    const take = Math.min(4, best.length);
+    const pick = best[Math.floor(Math.random()*take)];
+    return pick ? [pick.x, pick.y] : null;
+}
+
+function pushNeighborsToTargets(x,y){
+    for(const [nx,ny] of neighbors(x,y)){
+        const k = keyXY(nx,ny);
+        if(enemyAI.tried.has(k)) continue;
+        if(!enemyAI.targets.some(t=>t.x===nx && t.y===ny)) enemyAI.targets.push({x:nx,y:ny});
+    }
+}
+
+function setTurn(t){
+    currentTurn = t;
+    const turnEl = document.getElementById('turnIndicator');
+    if(turnEl){
+        if(t === 'placement') turnEl.textContent = 'Расстановка';
+        else if(t === 'player') turnEl.textContent = 'Ход: Игрок';
+        else if(t === 'enemy') turnEl.textContent = 'Ход: Противник';
+    }
+    // enable/disable clicking on enemy board depending on turn
+    if(t === 'player'){
+        enemyBoard.style.pointerEvents = 'auto';
+        enemyBoard.style.opacity = '1';
+    } else {
+        enemyBoard.style.pointerEvents = 'none';
+        enemyBoard.style.opacity = '0.85';
+    }
+}
+
+function checkPlacementComplete(){
+    const remaining = document.querySelectorAll('#dock .ship').length;
+    if(remaining === 0){
+        setTurn('player');
+        showMessage('Готово — ваш ход', 1600);
+    } else {
+        setTurn('placement');
+    }
+}
+
+function getCellSize(){
+    // compute cell size from player board width divided by number of columns
+    const w = playerBoard.getBoundingClientRect().width;
+    return w / SIZE;
+}
+
+// создаём поля
+function createGrid(root, owner){
+    for (let y = 1; y <= SIZE; y++) {
+        for (let x = 1; x <= SIZE; x++) {
+            const cell = document.createElement("div");
+            cell.className = "cell";
+            cell.dataset.x = x;
+            cell.dataset.y = y;
+            cell.dataset.owner = owner;
+            root.appendChild(cell);
+        }
+    }
+}
+
+createGrid(playerBoard, 'player');
+createGrid(enemyBoard, 'enemy');
+
+// save initial ship sizes (so auto-place works on every click)
+const INITIAL_SHIP_SIZES = Array.from(document.querySelectorAll('#dock .ship')).map(el=>parseInt(el.dataset.size,10));
+
+// preview styles (dynamic preview uses classes)
+const style = document.createElement('style');
+style.textContent = `
+    .cell.preview { background: rgba(255,255,0,0.35); }
+    .cell.preview.invalid { background: rgba(255,80,80,0.45); }
+`;
+document.head.appendChild(style);
+
+// helper: get cell by coords; flexible args: getCell(owner,x,y) or getCell(x,y) (owner defaults to 'player')
+function getCell(a,b,c){
+    let owner = 'player';
+    let x, y;
+    if(typeof a === 'string'){
+        owner = a; x = b; y = c;
+    } else {
+        x = a; y = b;
+    }
+    return document.querySelector(`.cell[data-owner="${owner}"][data-x="${x}"][data-y="${y}"]`);
+}
+
+// canPlace with optional ignore set (cells to ignore when checking collisions)
+function canPlace(cells, ignore = new Set(), owner = 'player'){
+    for(const {x,y} of cells){
+        if(x < 1 || x > SIZE || y < 1 || y > SIZE) return false;
+        for(let dx=-1; dx<=1; dx++){
+            for(let dy=-1; dy<=1; dy++){
+                const nx = x + dx;
+                const ny = y + dy;
+                const el = getCell(owner, nx, ny);
+                if(!el) continue;
+                if(el.classList.contains('ship')){
+                    const key = `${nx},${ny}`;
+                    if(!ignore.has(key)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// drag state
+let dragging = null; // {size, orientation: 'h'|'v', source: 'dock'|'board', element (for dock)}
+
+function clearPreview(){
+    document.querySelectorAll('.cell.preview').forEach(c => c.classList.remove('preview','invalid'));
+}
+
+function showPreviewFor(baseX, baseY){
+    clearPreview();
+    if(!dragging) return;
+    const cells = [];
+    for(let i=0;i<dragging.size;i++){
+        const cx = dragging.orientation === 'h' ? baseX + i : baseX;
+        const cy = dragging.orientation === 'h' ? baseY : baseY + i;
+        cells.push({x:cx,y:cy});
+    }
+
+    // ignore original ship cells when moving a placed ship
+    const ignore = new Set();
+    if(dragging.source === 'board' && dragging.originalCells){
+        dragging.originalCells.forEach(c=> ignore.add(`${c.x},${c.y}`));
+    }
+
+    const ok = canPlace(cells, ignore);
+    cells.forEach(({x,y})=>{
+        const el = getCell(x,y);
+        if(el) el.classList.add('preview');
+    });
+    if(!ok) document.querySelectorAll('.cell.preview').forEach(c=>c.classList.add('invalid'));
+    return ok;
+}
+
+// start dragging from dock
+document.querySelectorAll('#dock .ship').forEach(el=>{
+    el.addEventListener('pointerdown', e=>{
+        e.preventDefault();
+        const size = parseInt(el.dataset.size,10);
+        dragging = { size, orientation: 'h', source: 'dock', element: el };
+        el.setPointerCapture(e.pointerId);
+    });
+});
+
+// start dragging from board (existing ship) — remove ship visually and remember its cells
+playerBoard.addEventListener('pointerdown', e=>{
+    const target = e.target.closest('.cell');
+    if(!target) return;
+    if(!target.classList.contains('ship')) return;
+
+    e.preventDefault();
+    // collect connected ship cells (4-directional)
+    const stack = [[+target.dataset.x, +target.dataset.y]];
+    const visited = new Set();
+    const shipCells = [];
+    // capture ship id (if any) to preserve it when moving
+    const originalShipId = target.dataset.ship;
+    while(stack.length){
+        const [cx,cy] = stack.pop();
+        const key = `${cx},${cy}`;
+        if(visited.has(key)) continue;
+        visited.add(key);
+        const cell = getCell(cx,cy);
+        if(!cell || !cell.classList.contains('ship')) continue;
+        shipCells.push({x:cx,y:cy});
+        [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx,dy])=>stack.push([cx+dx,cy+dy]));
+    }
+
+    if(shipCells.length===0) return;
+    // determine orientation
+    const horizontal = shipCells.every(c => c.y === shipCells[0].y);
+    const size = shipCells.length;
+
+    // remove classes (remove from board while dragging)
+    shipCells.forEach(c=>{
+        const el = getCell(c.x,c.y);
+        if(el) el.classList.remove('ship');
+    });
+
+    dragging = { size, orientation: horizontal ? 'h' : 'v', source: 'board', originalCells: shipCells, originalShipId };
+    target.setPointerCapture(e.pointerId);
+});
+
+// helper: get full ship (connected component) starting from any ship cell
+function getShipFromCell(x,y){
+    const stack = [[x,y]];
+    const visited = new Set();
+    const ship = [];
+    while(stack.length){
+        const [cx,cy] = stack.pop();
+        const key = `${cx},${cy}`;
+        if(visited.has(key)) continue;
+        visited.add(key);
+        const el = getCell(cx,cy);
+        if(!el || !el.classList.contains('ship')) continue;
+        ship.push({x:cx,y:cy});
+        [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx,dy])=>stack.push([cx+dx,cy+dy]));
+    }
+    return ship;
+}
+
+// rotate a ship (array of {x,y}) around its first cell
+// rotate a ship (array of {x,y}) around a pivot cell (px,py). If pivot not provided or not part of ship, use ship[0]
+function rotateShipCells(ship, pivot){
+    if(!ship || ship.length===0) return;
+    // sort ship by axis to define order
+    const horizontal = ship.every(c=> c.y === ship[0].y);
+    const ordered = ship.slice().sort((a,b)=> horizontal ? a.x - b.x : a.y - b.y);
+
+    // determine pivot index in ordered array
+    let px = pivot && pivot.x;
+    let py = pivot && pivot.y;
+    let k = ordered.findIndex(c => c.x === px && c.y === py);
+    if(k === -1){
+        // fallback to first cell
+        k = 0;
+        px = ordered[0].x;
+        py = ordered[0].y;
+    }
+
+    const N = ordered.length;
+
+    // build rotated positions keeping pivot at same coordinate
+    const rotated = [];
+    for(let i=0;i<N;i++){
+        if(horizontal){
+            // horizontal -> vertical
+            rotated.push({ x: px, y: py + (i - k) });
+        } else {
+            // vertical -> horizontal
+            rotated.push({ x: px + (i - k), y: py });
+        }
+    }
+
+    // shift rotated inside bounds if necessary
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    rotated.forEach(r=>{ minX = Math.min(minX, r.x); maxX = Math.max(maxX, r.x); minY = Math.min(minY, r.y); maxY = Math.max(maxY, r.y); });
+    let shiftX = 0, shiftY = 0;
+    if(minX < 1) shiftX = 1 - minX;
+    if(maxX > SIZE) shiftX = SIZE - maxX;
+    if(minY < 1) shiftY = 1 - minY;
+    if(maxY > SIZE) shiftY = SIZE - maxY;
+    if(shiftX !== 0 || shiftY !== 0){
+        rotated.forEach(r=>{ r.x += shiftX; r.y += shiftY; });
+    }
+
+    // remove existing cells
+    ship.forEach(c=>{
+        const el = getCell(c.x,c.y);
+        if(el) el.classList.remove('ship');
+    });
+
+    // ignore original cells when checking placement
+    const ignore = new Set(ship.map(c=>`${c.x},${c.y}`));
+    if(!canPlace(rotated, ignore)){
+        // restore original cells
+        ship.forEach(c=>{
+            const el = getCell(c.x,c.y);
+            if(el) el.classList.add('ship');
+        });
+        return false;
+    }
+
+    // apply rotated
+    rotated.forEach(c=>{
+        const el = getCell(c.x,c.y);
+        if(el) el.classList.add('ship');
+    });
+    return true;
+}
+
+// rotate on click above ship: if user clicks a cell that has a ship cell directly below it, rotate that ship
+playerBoard.addEventListener('click', e=>{
+    if(dragging) return; // ignore during drag
+    const target = e.target.closest('.cell');
+    if(!target) return;
+    const x = +target.dataset.x;
+    const y = +target.dataset.y;
+    // check cell below
+    const below = getCell(x, y+1);
+    if(below && below.classList.contains('ship')){
+        const ship = getShipFromCell(x, y+1);
+        rotateShipCells(ship);
+        return;
+    }
+    // also allow clicking left/right/top adjacent to rotate (helpful if 'above' click is ambiguous)
+    const adj = [[0,-1],[0,1],[-1,0],[1,0]];
+    for(const [dx,dy] of adj){
+        const nx = x + dx;
+        const ny = y + dy;
+        const c = getCell(nx, ny);
+        if(c && c.classList.contains('ship')){
+            const ship = getShipFromCell(nx, ny);
+            rotateShipCells(ship);
+            return;
+        }
+    }
+});
+
+// clear all ships from board
+function clearAllShips(){
+    document.querySelectorAll('.cell.ship').forEach(c=>c.classList.remove('ship'));
+}
+
+// Auto-place ships from initial template randomly (works on every click)
+// autoPlace for a specific owner. If keepDock===true, do not remove dock items (useful for enemy).
+function autoPlace(owner = 'player', keepDock = false){
+    const shipSizes = INITIAL_SHIP_SIZES.slice();
+    if(shipSizes.length === 0) return;
+    // Intelligent placement: for each ship, enumerate all valid placements and choose
+    // the one that maximizes distance to existing ships (to spread ships out).
+    // We'll try several restarts in case ordering blocks placement.
+    const maxRestarts = 60;
+    for(let restart=0; restart<maxRestarts; restart++){
+        // clear only that owner's ships
+        document.querySelectorAll(`.cell[data-owner="${owner}"].ship`).forEach(c=>{ c.classList.remove('ship'); delete c.dataset.ship; c.textContent = ''; });
+
+        let okAll = true;
+        // place larger ships first
+        shipSizes.sort((a,b)=>b - a);
+
+        // helper: get currently placed ship cells for owner
+        function placedCells(){
+            return Array.from(document.querySelectorAll(`.cell[data-owner="${owner}"].ship`)).map(c=>({x:+c.dataset.x,y:+c.dataset.y}));
+        }
+
+        // score candidate by minimal Manhattan distance to any existing placed cell (higher = more isolated)
+        function scoreCandidate(cells, existing){
+            if(existing.length === 0) return Infinity; // if nothing placed yet, prefer center but treat as high score
+            let minDist = Infinity;
+            for(const a of cells){
+                for(const b of existing){
+                    const d = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+                    if(d < minDist) minDist = d;
+                }
+            }
+            return minDist;
+        }
+
+        for(const size of shipSizes){
+            const existing = placedCells();
+            const candidates = [];
+            for(let y=1;y<=SIZE;y++){
+                for(let x=1;x<=SIZE;x++){
+                    for(const orientation of ['h','v']){
+                        const cells = [];
+                        for(let i=0;i<size;i++){
+                            const cx = orientation === 'h' ? x + i : x;
+                            const cy = orientation === 'h' ? y : y + i;
+                            if(cx < 1 || cx > SIZE || cy < 1 || cy > SIZE){ cells.length = 0; break; }
+                            cells.push({x:cx,y:cy});
+                        }
+                        if(cells.length === 0) continue;
+                        if(canPlace(cells, new Set(), owner)){
+                            const sc = scoreCandidate(cells, existing);
+                            candidates.push({cells,orientation,score:sc});
+                        }
+                    }
+                }
+            }
+
+            if(candidates.length === 0){ okAll = false; break; }
+
+            // prefer candidates with highest score (most isolated). If multiple top candidates, pick random among top 6.
+            candidates.sort((a,b)=>b.score - a.score);
+            const top = Math.max(1, Math.min(6, Math.floor(candidates.length * 0.15) || 1));
+            const pickPool = candidates.slice(0, Math.max(top, 1));
+            const choice = pickPool[Math.floor(Math.random() * pickPool.length)];
+
+            const id = `${owner}-${shipIdCounter++}`;
+            choice.cells.forEach(c=>{
+                const el = getCell(owner, c.x, c.y);
+                if(el){ el.classList.add('ship'); el.dataset.ship = id; }
+            });
+        }
+
+        if(okAll){
+            if(!keepDock && owner === 'player'){
+                // remove dock elements so ships disappear from reserve
+                document.querySelectorAll('#dock .ship').forEach(el=>el.remove());
+            }
+            return true;
+        }
+        // if failed, loop will clear and retry
+    }
+    if(owner === 'player') alert('Не удалось автоматически расставить корабли. Попробуйте очистить поле и повторить.');
+    return false;
+}
+
+// wire auto place button
+const autoBtn = document.getElementById('autoPlaceBtn');
+if(autoBtn) autoBtn.addEventListener('click', ()=>{ autoPlace('player', false); checkPlacementComplete(); });
+
+// helper: wire pointerdown handlers to current dock ship elements
+function wireDockShips(){
+    document.querySelectorAll('#dock .ship').forEach(el=>{
+        el.addEventListener('pointerdown', e=>{
+            e.preventDefault();
+            const size = parseInt(el.dataset.size,10);
+            dragging = { size, orientation: 'h', source: 'dock', element: el };
+            el.setPointerCapture(e.pointerId);
+        });
+    });
+}
+
+// recreate dock ship elements from INITIAL_SHIP_SIZES (keeps autoPlaceBtn intact)
+function recreateDockShips(){
+    const dock = document.getElementById('dock');
+    // remove existing ships (but keep buttons)
+    Array.from(dock.querySelectorAll('.ship')).forEach(el=>el.remove());
+    for(const size of INITIAL_SHIP_SIZES){
+        const d = document.createElement('div');
+        d.className = 'ship';
+        d.dataset.size = size;
+        d.textContent = `Корабль ${size}`;
+        dock.appendChild(d);
+    }
+    wireDockShips();
+}
+
+// reset whole game state: boards, dock, scores, AI
+function resetGame(){
+    window.gameOver = false;
+    window.playerHits = 0;
+    window.enemyHits = 0;
+    window.totalShipCells = INITIAL_SHIP_SIZES.reduce((s,v)=>s+v,0);
+    shipIdCounter = 1;
+    dragging = null;
+
+    // clear boards and recreate cells
+    playerBoard.innerHTML = '';
+    enemyBoard.innerHTML = '';
+    createGrid(playerBoard, 'player');
+    createGrid(enemyBoard, 'enemy');
+
+    // recreate dock ships
+    recreateDockShips();
+
+    // reset AI
+    enemyAI.mode = 'hunt';
+    enemyAI.targets = [];
+    enemyAI.hits = [];
+    enemyAI.tried.clear();
+    enemyAI.remainingShipSizes = INITIAL_SHIP_SIZES.slice();
+
+    // reset messages and scores
+    const msg = document.getElementById('message'); if(msg) msg.textContent = '';
+    updateScores();
+
+    // place enemy ships automatically
+    autoPlace('enemy', true);
+
+    // go to placement state
+    checkPlacementComplete();
+    // ensure board sizing is adapted
+    adjustBoardSizes();
+}
+
+// add restart button next to autoPlace
+if(autoBtn){
+    const restartBtn = document.createElement('button');
+    restartBtn.id = 'restartBtn';
+    restartBtn.textContent = 'Новая игра';
+    restartBtn.style.marginLeft = '8px';
+    autoBtn.parentNode.insertBefore(restartBtn, autoBtn.nextSibling);
+    restartBtn.addEventListener('click', ()=>{ resetGame(); });
+}
+
+// place enemy ships on load (hidden until hit)
+window.addEventListener('load', ()=>{
+    // try to place enemy without affecting dock
+    autoPlace('enemy', true);
+    // reset AI state on load
+    enemyAI.mode = 'hunt';
+    enemyAI.targets = [];
+    enemyAI.hits = [];
+    enemyAI.tried.clear();
+    // initialize remaining ship sizes for AI
+    enemyAI.remainingShipSizes = INITIAL_SHIP_SIZES.slice();
+    // initial state: player must place ships
+    checkPlacementComplete();
+    // wire dock ship handlers for the initial dock elements
+    wireDockShips();
+    // adjust board sizes to fit viewport
+    adjustBoardSizes();
+});
+
+// shooting handler for enemy board
+enemyBoard.addEventListener('click', e=>{
+    if(window.gameOver) return;
+    // block shooting until placement finished
+    if(currentTurn !== 'player'){
+        showMessage('Сейчас не ваш ход');
+        return;
+    }
+    const cell = e.target.closest('.cell');
+    if(!cell) return;
+    if(cell.dataset.owner !== 'enemy') return;
+    // ignore if already shot
+    if(cell.classList.contains('hit') || cell.classList.contains('miss')) return;
+    if(cell.classList.contains('ship')){
+        // hit: reveal and mark
+        cell.classList.add('hit');
+        // reveal ship visually
+        cell.classList.remove('ship');
+        cell.textContent = '✖';
+        // check ship status (ranil or ubil)
+        const shipId = cell.dataset.ship;
+        if(shipId){
+            const shipCells = Array.from(document.querySelectorAll(`.cell[data-owner="enemy"][data-ship="${shipId}"]`));
+            const total = shipCells.length;
+            const hits = shipCells.filter(c=>c.classList.contains('hit')).length;
+            if(hits >= total){
+                // sunk
+                shipCells.forEach(c=>{ c.classList.add('sunk'); c.textContent = '✖'; });
+                showMessage('Убил');
+            } else {
+                showMessage('Ранил');
+            }
+        }
+    } else {
+        cell.classList.add('miss');
+        cell.textContent = '•';
+    }
+
+    // update score and check win
+    if(!window.totalShipCells) window.totalShipCells = INITIAL_SHIP_SIZES.reduce((s,v)=>s+v,0);
+    if(!window.playerHits) window.playerHits = 0;
+    if(cell.classList.contains('hit')) window.playerHits++;
+    updateScores();
+    if(window.playerHits >= window.totalShipCells){
+        window.gameOver = true;
+        setTimeout(()=>alert('Вы победили!'),50);
+        return;
+    }
+
+    // если попал — игрок остаётся на ходе и может стрелять снова; при промахе — передаём ход противнику
+    const playerHit = cell.classList.contains('hit') || cell.classList.contains('sunk');
+    if(playerHit){
+        // игрок продолжает стрелять (не меняем currentTurn)
+        // оставляем визуальный индикатор без изменений
+    } else {
+        // промах — ход переходит к противнику
+        setTurn('enemy');
+        setTimeout(enemyTurn, 600);
+    }
+});
+
+function updateScores(){
+    document.getElementById('playerScore').textContent = `Игрок: ${window.playerHits||0}`;
+    document.getElementById('enemyScore').textContent = `Противник: ${window.enemyHits||0}`;
+}
+
+function showMessage(text, timeout = 1800){
+    const el = document.getElementById('message');
+    if(!el) return;
+    el.textContent = text;
+    if(timeout>0){
+        clearTimeout(showMessage._t);
+        showMessage._t = setTimeout(()=>{ el.textContent = ''; }, timeout);
+    }
+}
+
+// reveal all enemy ships (used when game ends)
+function revealEnemyShips(){
+    const cells = document.querySelectorAll('.cell[data-owner="enemy"]');
+    cells.forEach(c=>{
+        if(c.classList.contains('ship')){
+            // visually reveal remaining ship cells
+            c.classList.add('revealed');
+            // add a simple marker if empty
+            if(!c.textContent) c.textContent = '■';
+        }
+    });
+}
+
+// Adjust board sizes so cells stay usable on different screens
+function adjustBoardSizes(){
+    const minCell = 44; // px
+    const sizePxMin = minCell * SIZE;
+    // choose desired board width: between min required and a viewport-based limit
+    const vwLimit = Math.min(window.innerWidth * 0.9, window.innerHeight * 0.75);
+    const desired = Math.max(sizePxMin, Math.min(vwLimit, parseInt(getComputedStyle(document.documentElement).getPropertyValue('--board-max')) || 560));
+    document.querySelectorAll('.board').forEach(b=>{ b.style.width = desired + 'px'; });
+}
+
+// observe container changes to recalc sizes
+const __resizeObserver = new ResizeObserver(()=>{ adjustBoardSizes(); });
+try{ const cont = document.getElementById('container'); if(cont) __resizeObserver.observe(cont); }catch(e){}
+window.addEventListener('resize', ()=>{ clearTimeout(adjustBoardSizes._t); adjustBoardSizes._t = setTimeout(adjustBoardSizes, 80); });
+window.addEventListener('orientationchange', ()=>{ setTimeout(adjustBoardSizes, 200); });
+
+function enemyTurn(){
+    if(window.gameOver) return;
+    if(currentTurn !== 'enemy') return;
+
+    // cleanup targets that became invalid
+    enemyAI.targets = enemyAI.targets.filter(t=>{
+        const el = getCell('player', t.x, t.y);
+        return el && !el.classList.contains('hit') && !el.classList.contains('miss');
+    });
+
+    // choose target based on mode
+    let tx = null, ty = null;
+    if(enemyAI.mode === 'target' && enemyAI.targets.length){
+        const t = enemyAI.targets.shift(); tx = t.x; ty = t.y;
+    } else {
+        // hunt mode
+        enemyAI.mode = 'hunt';
+        const p = pickHuntCell();
+        if(!p) return;
+        [tx,ty] = p;
+    }
+
+    const k = keyXY(tx,ty);
+    enemyAI.tried.add(k);
+    const target = getCell('player', tx, ty);
+    if(!target) return;
+
+    if(target.classList.contains('ship')){
+        // hit
+        target.classList.add('hit');
+        target.classList.remove('ship');
+        target.textContent = '✖';
+        window.enemyHits = (window.enemyHits || 0) + 1;
+        enemyAI.hits.push({x:tx,y:ty});
+
+        if(enemyAI.mode !== 'target') enemyAI.mode = 'target';
+        if(enemyAI.hits.length === 1){
+            pushNeighborsToTargets(tx,ty);
+        } else {
+            // determine orientation and focus targets along the line
+            const a = enemyAI.hits[0];
+            const b = enemyAI.hits[enemyAI.hits.length-1];
+            if(a.x === b.x){
+                const ys = enemyAI.hits.map(h=>h.y);
+                const minY = Math.min(...ys), maxY = Math.max(...ys);
+                [[a.x, minY-1],[a.x, maxY+1]].forEach(([nx,ny])=>{
+                    if(inBounds(nx,ny) && !enemyAI.tried.has(keyXY(nx,ny))) enemyAI.targets.unshift({x:nx,y:ny});
+                });
+                enemyAI.targets = enemyAI.targets.filter(t => t.x === a.x);
+            } else if(a.y === b.y){
+                const xs = enemyAI.hits.map(h=>h.x);
+                const minX = Math.min(...xs), maxX = Math.max(...xs);
+                [[minX-1, a.y],[maxX+1, a.y]].forEach(([nx,ny])=>{
+                    if(inBounds(nx,ny) && !enemyAI.tried.has(keyXY(nx,ny))) enemyAI.targets.unshift({x:nx,y:ny});
+                });
+                enemyAI.targets = enemyAI.targets.filter(t => t.y === a.y);
+            } else {
+                pushNeighborsToTargets(tx,ty);
+            }
+        }
+
+        // check sinking
+        const shipId = target.dataset.ship;
+        if(shipId){
+            const shipCells = Array.from(document.querySelectorAll(`.cell[data-owner=\"player\"][data-ship=\"${shipId}\"]`));
+            const total = shipCells.length;
+            const hits = shipCells.filter(c=>c.classList.contains('hit')).length;
+            if(hits >= total){
+                shipCells.forEach(c=>{ c.classList.add('sunk'); c.textContent='✖'; });
+                showMessage('Противник убил ваш корабль');
+                // remove this ship size from AI remaining sizes (one occurrence)
+                const idx = enemyAI.remainingShipSizes.indexOf(total);
+                if(idx !== -1) enemyAI.remainingShipSizes.splice(idx,1);
+                // mark surrounding cells as misses (ships cannot touch) to improve AI
+                shipCells.forEach(sc=>{
+                    const sx = +sc.dataset.x, sy = +sc.dataset.y;
+                    for(let dy=-1; dy<=1; dy++){
+                        for(let dx=-1; dx<=1; dx++){
+                            const nx = sx + dx, ny = sy + dy;
+                            if(!inBounds(nx,ny)) continue;
+                            const near = getCell('player', nx, ny);
+                            if(!near) continue;
+                            const k2 = keyXY(nx,ny);
+                            if(near.classList.contains('hit') || near.classList.contains('sunk')) continue;
+                            if(!near.classList.contains('miss')){
+                                near.classList.add('miss');
+                                near.textContent = '•';
+                            }
+                            enemyAI.tried.add(k2);
+                        }
+                    }
+                });
+                // reset target state
+                enemyAI.targets = [];
+                enemyAI.hits = [];
+                enemyAI.mode = 'hunt';
+            }
+        }
+
+        updateScores();
+        if(window.enemyHits >= window.totalShipCells){
+            // reveal remaining enemy ships for the player to see
+            revealEnemyShips();
+            window.gameOver = true;
+            setTimeout(()=>alert('Противник победил!'),50);
+            return;
+        }
+        // on hit, enemy shoots again
+        setTimeout(enemyTurn, 600);
+    } else {
+        // miss
+        target.classList.add('miss');
+        target.textContent = '•';
+        updateScores();
+        // if miss while targeting, continue with next target next time; if no targets left, go back to hunt
+        if(enemyAI.targets.length === 0 && enemyAI.hits.length === 0) enemyAI.mode = 'hunt';
+        setTurn('player');
+    }
+}
+
+// pointer move -> update preview
+document.addEventListener('pointermove', e=>{
+    if(!dragging) return;
+    const rect = playerBoard.getBoundingClientRect();
+    const px = e.clientX;
+    const py = e.clientY;
+    if(px < rect.left || px > rect.right || py < rect.top || py > rect.bottom){
+        clearPreview();
+        return;
+    }
+    const cellSize = getCellSize();
+    const x = Math.floor((px - rect.left) / cellSize) + 1;
+    const y = Math.floor((py - rect.top) / cellSize) + 1;
+    showPreviewFor(x,y);
+});
+
+// drop / end drag
+function finishDrag(e){
+    if(!dragging) return;
+    const rect = playerBoard.getBoundingClientRect();
+    const px = e.clientX;
+    const py = e.clientY;
+    const cellSize = getCellSize();
+    const x = Math.floor((px - rect.left) / cellSize) + 1;
+    const y = Math.floor((py - rect.top) / cellSize) + 1;
+
+    const cells = [];
+    for(let i=0;i<dragging.size;i++){
+        const cx = dragging.orientation === 'h' ? x + i : x;
+        const cy = dragging.orientation === 'h' ? y : y + i;
+        cells.push({x:cx,y:cy});
+    }
+
+    const ignore = new Set();
+    if(dragging.source === 'board' && dragging.originalCells){
+        dragging.originalCells.forEach(c=> ignore.add(`${c.x},${c.y}`));
+    }
+
+    const ok = canPlace(cells, ignore);
+    clearPreview();
+    if(ok){
+        // remove original cells (already removed for board source)
+        // if moving an existing ship, preserve its id; otherwise create new id
+        let assignedId = null;
+        if(dragging.source === 'board' && dragging.originalShipId){
+            assignedId = dragging.originalShipId;
+        } else if(dragging.source === 'dock'){
+            assignedId = `player-${shipIdCounter++}`;
+        }
+        cells.forEach(({x,y})=>{
+            const el = getCell(x,y);
+            if(el){ el.classList.add('ship'); if(assignedId) el.dataset.ship = assignedId; }
+        });
+
+        // if from dock — remove dock element
+        if(dragging.source === 'dock' && dragging.element){
+            dragging.element.remove();
+            // after removing from dock, check if placement is complete
+            checkPlacementComplete();
+        }
+        // if moved from board, clear old ship id attributes
+        if(dragging.source === 'board' && dragging.originalCells && dragging.originalShipId){
+            dragging.originalCells.forEach(c=>{
+                const old = getCell(c.x,c.y);
+                if(old && old.dataset.ship === dragging.originalShipId){ delete old.dataset.ship; }
+            });
+        }
+    } else {
+        // if was moving from board, restore original cells
+        if(dragging.source === 'board' && dragging.originalCells){
+            dragging.originalCells.forEach(c=>{
+                const el = getCell(c.x,c.y);
+                if(el) el.classList.add('ship');
+            });
+        }
+    }
+
+    dragging = null;
+}
+
+document.addEventListener('pointerup', finishDrag);
+
+// rotation while dragging via key 'r'
+document.addEventListener('keydown', e=>{
+    if(!dragging) return;
+    if(e.key.toLowerCase() === 'r'){
+        dragging.orientation = dragging.orientation === 'h' ? 'v' : 'h';
+        // try to update preview at current pointer position
+        // find current pointer position via last known mouse position: use document.pointerEvents not available, so no exact position — simply clear preview
+        clearPreview();
+    }
+});
+
+// also allow double click on board during dragging to rotate (good for touch)
+let lastTap = 0;
+playerBoard.addEventListener('pointerdown', e=>{
+    if(!dragging) return;
+    const now = Date.now();
+    if(now - lastTap < 300){
+        dragging.orientation = dragging.orientation === 'h' ? 'v' : 'h';
+        clearPreview();
+    }
+    lastTap = now;
+});
+</script>
+
+</body>
+</html>
